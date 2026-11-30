@@ -892,6 +892,8 @@ MATCH_FIELDS = {
     "pbb_isid": to_match_masked_int,
     "tunnel_id": to_match_masked_int,
     "ipv6_exthdr": to_match_masked_int,
+    # ONF extension EXT-109 (OXM_OF_TCP_FLAGS in OpenFlow 1.5)
+    "tcp_flags": to_match_masked_int,
     # Nicira extensions, see ovs-fields(7)
     "eth_type_nxm": str_to_int,
     "ip_proto_nxm": str_to_int,
@@ -901,6 +903,11 @@ MATCH_FIELDS = {
     "ct_mark": to_match_masked_int,
     "ct_label": to_match_masked_int,
 }
+
+
+# Match fields that can be matched but not set, and that table features
+# cannot list: os_ken cannot serialize the OXM ID of an experimenter field.
+EXPERIMENTER_MATCH_FIELDS = frozenset(("tcp_flags",))
 
 
 def match_from_dict(match_dict):
