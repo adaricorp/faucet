@@ -75,5 +75,23 @@ class ValveOfTestCase(unittest.TestCase):  # pytype: disable=module-attr
         self.assertEqual(str(flow), reordered_str[-1], msg=reordered)
 
 
+class ValveOfTcpFlagsTestCase(unittest.TestCase):  # pytype: disable=module-attr
+    """Test matching on TCP flags."""
+
+    def test_tcp_flags_after_prerequisites(self):
+        """Test tcp_flags is sent masked, after eth_type and ip_proto."""
+        match = valve_of.match_from_dict(
+            {"tcp_flags": "0x004/0x004", "ip_proto": 6, "eth_type": 0x0800}
+        )
+        buf = bytearray()
+        match.serialize(buf, 0)
+        parsed = valve_of.parser.OFPMatch.parser(bytes(buf), 0)
+        self.assertEqual(
+            ["eth_type", "ip_proto", "tcp_flags"],
+            [field for field, _ in parsed.items()],
+        )
+        self.assertEqual((4, 4), parsed["tcp_flags"])
+
+
 if __name__ == "__main__":
     unittest.main()  # pytype: disable=module-attr
