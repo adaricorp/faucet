@@ -678,11 +678,25 @@ class DP(Conf):
                     "set_fields not all OpenFlow OXM fields %s"
                     % (set_fields - oxm_fields),
                 )
+                experimenter_sets = set_fields & valve_of.EXPERIMENTER_MATCH_FIELDS
+                test_config_condition(
+                    experimenter_sets,
+                    "%s cannot be set" % ", ".join(sorted(experimenter_sets)),
+                )
             if table_config.match_types:
                 matches = set(match for match, _ in table_config.match_types)
                 test_config_condition(
                     not matches.issubset(oxm_fields),
                     "matches not all OpenFlow OXM fields %s" % (matches - oxm_fields),
+                )
+                experimenter_matches = matches & valve_of.EXPERIMENTER_MATCH_FIELDS
+                test_config_condition(
+                    experimenter_matches
+                    and getattr(
+                        SUPPORTED_HARDWARE.get(self.hardware), "USE_OXM_IDS", False
+                    ),
+                    "%s cannot match %s"
+                    % (self.hardware, ", ".join(sorted(experimenter_matches))),
                 )
 
             scale_factor = 1.0

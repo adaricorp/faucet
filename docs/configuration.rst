@@ -1057,7 +1057,11 @@ priority, and have no such limit.
 Each rule is a dictionary containing the single key 'rule' with matches
 and actions. Matches are key/values based on the `ryu RESTFul API.
 <https://ryu.readthedocs.io/en/latest/app/ofctl_rest.html#reference-description-of-match-and-actions>`_
-Actions is a dictionary of actions to apply upon match.
+Actions is a dictionary of actions to apply upon match. ``tcp_flags``
+(with ``dl_type`` and ``nw_proto: 6``) matches TCP flags as a masked
+value, such as ``tcp_flags: 0x004/0x004`` for any segment with RST set.
+Hardware whose table features list match fields, other than
+``Open vSwitch TFM``, cannot match it.
 
 .. note:: When setting allow to true, the packet will be submitted to the
     next table AFTER having the output actions applied to it.

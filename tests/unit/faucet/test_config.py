@@ -755,6 +755,98 @@ dps:
 """
         self.check_config_success(config, cp.dp_parser)
 
+    def test_acl_tcp_flags_valid(self):
+        """Test an ACL can match TCP flags."""
+        config = """
+acls:
+    tcp-flags-acl:
+        - rule:
+            dl_type: 0x800
+            nw_proto: 6
+            tcp_flags: 0x004/0x004
+            actions:
+                allow: 0
+dps:
+    sw1:
+        dp_id: 0x1
+        hardware: "Open vSwitch"
+        interfaces:
+            1:
+                native_vlan: 100
+                acls_in: [tcp-flags-acl]
+"""
+        self.check_config_success(config, cp.dp_parser)
+
+    def test_acl_tcp_flags_ovs_tfm_valid(self):
+        """Test TCP flags can be matched where table features list no OXM IDs."""
+        config = """
+acls:
+    tcp-flags-acl:
+        - rule:
+            dl_type: 0x800
+            nw_proto: 6
+            tcp_flags: 0x004/0x004
+            actions:
+                allow: 0
+dps:
+    sw1:
+        dp_id: 0x1
+        hardware: "Open vSwitch TFM"
+        interfaces:
+            1:
+                native_vlan: 100
+                acls_in: [tcp-flags-acl]
+"""
+        self.check_config_success(config, cp.dp_parser)
+
+    def test_acl_tcp_flags_set_invalid(self):
+        """Test TCP flags cannot be set."""
+        config = """
+acls:
+    tcp-flags-acl:
+        - rule:
+            dl_type: 0x800
+            nw_proto: 6
+            actions:
+                output:
+                    set_fields:
+                        - tcp_flags: 4
+                    port: 2
+dps:
+    sw1:
+        dp_id: 0x1
+        hardware: "Open vSwitch"
+        interfaces:
+            1:
+                native_vlan: 100
+                acls_in: [tcp-flags-acl]
+            2:
+                native_vlan: 100
+"""
+        self.check_config_failure(config, cp.dp_parser)
+
+    def test_acl_tcp_flags_tfm_invalid(self):
+        """Test TCP flags cannot be matched where table features list OXM IDs."""
+        config = """
+acls:
+    tcp-flags-acl:
+        - rule:
+            dl_type: 0x800
+            nw_proto: 6
+            tcp_flags: 0x004/0x004
+            actions:
+                allow: 0
+dps:
+    sw1:
+        dp_id: 0x1
+        hardware: "GenericTFM"
+        interfaces:
+            1:
+                native_vlan: 100
+                acls_in: [tcp-flags-acl]
+"""
+        self.check_config_failure(config, cp.dp_parser)
+
     def test_acls_vlan_valid(self):
         """Test ACLs can be combined on VLAN."""
         config = """
