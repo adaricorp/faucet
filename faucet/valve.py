@@ -1289,12 +1289,16 @@ class Valve:
         self._end_connection_bundle(closing=closing)
         self.ports_delete(self.dp.ports.keys(), now=now)
 
-    def _port_delete_flows_state(self, port, keep_cache=False, expire_vids=None):
+    def _port_delete_flows_state(
+        self, port, keep_cache=False, expire_vids=None, managers=None
+    ):
         """Delete flows/state for a port."""
         ofmsgs = []
         for route_manager in self._route_manager_by_ipv.values():
             ofmsgs.extend(route_manager.expire_port_nexthops(port, vids=expire_vids))
         for manager in self._managers:
+            if managers is not None and manager not in managers:
+                continue
             ofmsgs.extend(manager.del_port(port))
         if not keep_cache:
             for vlan in port.vlans():
@@ -2562,6 +2566,7 @@ class Valve:
                 added_meters: (set): added meter numbers.
                 changed_meters: (set): changed meter numbers.
                 dp_config_changed (bool): True if DP config changed.
+                dp_timeouts_changed (bool): True if DP timeout configuration changed.
             valves (list): List of other running valves
         Returns:
             tuple:
@@ -2586,6 +2591,7 @@ class Valve:
             added_meters,
             changed_meters,
             _,
+            dp_timeouts_changed,
         ) = changes
         restart_type = "cold"
         ofmsgs = []
@@ -2725,6 +2731,23 @@ class Valve:
         if changed_vids:
             changed_vlans = {self.dp.vlans[vid] for vid in changed_vids}
             ofmsgs.extend(self.add_vlans(changed_vlans, cold_start=False))
+        if dp_timeouts_changed and self.switch_manager:
+            for port in self.dp.ports.values():
+                if not self.dp.port_no_valid(port.number):
+                    continue
+                if port.number in added_ports or port.number in changed_ports:
+                    continue
+                if port.number not in self.dp.dyn_up_port_nos:
+                    continue
+                ofmsgs.extend(
+                    self._port_delete_flows_state(port, managers=[self.switch_manager])
+                )
+                ofmsgs.extend(self.switch_manager.add_port(port))
+                # The port stays up, so forget the next hops just expired
+                # with it, which are requested again when a port comes up.
+                for vlan in port.vlans():
+                    for ipv in self._route_manager_by_ipv:
+                        vlan.pop_port_expired_gws(port, ipv)
         for vid in added_vids | (changed_vids - kept_routing_vids):
             # Other VLANs in the same router keep their resolved next hops,
             # so install their routes on the added or changed VLAN too.
