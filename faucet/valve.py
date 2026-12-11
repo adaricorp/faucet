@@ -40,6 +40,31 @@ from faucet.valve_outonly import OutputOnlyManager
 from faucet.valve_stack import ValveStackManager
 
 
+class PortVLANsChange:  # pylint: disable=too-few-public-methods
+    """How a port that changes only in its VLANs is changed in place."""
+
+    __slots__ = [
+        "del_vlans",
+        "add_vids",
+        "untagged",
+        "acls_changed",
+        "retagged_vids",
+    ]
+
+    def __init__(self, del_vlans, add_vids, untagged, acls_changed, retagged_vids):
+        # VLANs of the running config to delete the port's flows and hosts on.
+        self.del_vlans = del_vlans
+        # VIDs of the new config's VLANs to add the port's flows on.
+        self.add_vids = add_vids
+        # True if the port's untagged VLAN changes.
+        self.untagged = untagged
+        # True if the port's own ACLs change.
+        self.acls_changed = acls_changed
+        # VIDs the port carries in both configs, tagged in one and untagged
+        # in the other.
+        self.retagged_vids = retagged_vids
+
+
 # TODO: has to be here to avoid eventlet monkey patch in faucet_dot1x.
 class Dot1xManager(ValveManagerBase):
     """Dot1x protocol manager.
@@ -1839,6 +1864,188 @@ class Valve:
             }
         return expire_vids_by_port
 
+    @staticmethod
+    def _port_vlans_in_place(dp, port):
+        """Return True if a port of dp can change its VLANs in place."""
+        if dp.stack or (dp.dot1x and port.number == dp.dot1x["nfv_sw_port"]):
+            return False
+        if port.lacp or port.stack or port.dot1x:
+            return False
+        if port.output_only or port.coprocessor:
+            return False
+        return bool(port.vlans())
+
+    @staticmethod
+    def _port_vlan_modes(port):
+        """Return whether a port carries each of its VLANs tagged, by VID."""
+        modes = {vlan.vid: True for vlan in port.tagged_vlans}
+        if port.native_vlan is not None:
+            modes[port.native_vlan.vid] = False
+        return modes
+
+    @staticmethod
+    def _learn_settings(dp):
+        """Return the DP settings that a learned host's flows are made with."""
+        return (
+            dp.timeout,
+            dp.learn_jitter,
+            dp.cache_update_guard_time,
+            dp.idle_dst,
+            dp.use_idle_timeout,
+            dp.learn_ban_timeout,
+        )
+
+    def _port_vlans_changes(self, new_dp, changed_ports, vlan_changes):
+        """Return which changed ports to change in place, and how.
+
+        A port whose own config changes only in which VLANs it carries, and
+        perhaps in its ACLs, or that is changed only because of the VLANs it
+        carries, keeps its flows and learned hosts on each VLAN it carries as
+        it did, tagged or untagged, unless that VLAN changes. Only its flows
+        on its other VLANs are deleted and added. LACP, stack, 802.1X, output
+        only and coprocessor ports, and the ports of a stacked DP, are deleted
+        and added again instead, as is every port when the DP's settings for
+        learned hosts' flows change.
+
+        Args:
+            new_dp (DP): new dataplane configuration.
+            changed_ports (set): changed port numbers.
+            vlan_changes (tuple): changed, deleted and changed ACL only VLAN IDs.
+        Returns:
+            dict: PortVLANsChange by port number.
+        """
+        changed_vids, deleted_vids, changed_acl_vlans = vlan_changes
+        port_changes = {}
+        if self._learn_settings(self.dp) != self._learn_settings(new_dp):
+            return port_changes
+        for port_num in changed_ports:
+            port = self.dp.ports.get(port_num, None)
+            new_port = new_dp.ports.get(port_num, None)
+            if port is None or new_port is None:
+                continue
+            if not (
+                self._port_vlans_in_place(self.dp, port)
+                and self._port_vlans_in_place(new_dp, new_port)
+                and port.mirror == new_port.mirror
+                and port.ignore_subconf(
+                    new_port,
+                    ignore_keys=[
+                        "acls_in",
+                        "description",
+                        "native_vlan",
+                        "tagged_vlans",
+                    ],
+                )
+            ):
+                continue
+            modes = self._port_vlan_modes(port)
+            new_modes = self._port_vlan_modes(new_port)
+            moved_vids = {
+                vid
+                for vid in modes.keys() | new_modes.keys()
+                if modes.get(vid, None) != new_modes.get(vid, None)
+            }
+            del_vids = moved_vids | changed_vids | deleted_vids
+            add_vids = moved_vids | changed_vids | changed_acl_vlans
+            port_changes[port_num] = PortVLANsChange(
+                [vlan for vlan in port.vlans() if vlan.vid in del_vids],
+                {vid for vid in new_modes if vid in add_vids},
+                {vid for vid, tagged in modes.items() if not tagged}
+                != {vid for vid, tagged in new_modes.items() if not tagged},
+                list(port.acls_in or []) != list(new_port.acls_in or []),
+                {vid for vid in moved_vids if vid in modes and vid in new_modes},
+            )
+        return port_changes
+
+    def _del_port_vlans_in_place(self, port_changes, expire_vids_by_port):
+        """Return flows deleting what ports changed in place no longer have.
+
+        Args:
+            port_changes (dict): _port_vlans_changes().
+            expire_vids_by_port (dict): VLAN IDs to expire next hops on, by
+                port number.
+        Returns:
+            list: OpenFlow messages.
+        """
+        ofmsgs = []
+        for port_num, change in sorted(port_changes.items()):
+            port = self.dp.ports[port_num]
+            for route_manager in self._route_manager_by_ipv.values():
+                ofmsgs.extend(
+                    route_manager.expire_port_nexthops(
+                        port, vids=expire_vids_by_port.get(port_num, None)
+                    )
+                )
+            for manager in self._managers:
+                ofmsgs.extend(
+                    manager.del_port_vlans(port, change.del_vlans, change.untagged)
+                )
+            for vlan in change.del_vlans:
+                for entry in port.hosts([vlan]):
+                    self._update_expired_host(entry, vlan)
+                vlan.clear_cache_hosts_on_port(port)
+        return ofmsgs
+
+    @staticmethod
+    def _rehome_port_hosts(port):
+        """Point the hosts and next hops kept on a port at its new config."""
+        for vlan in port.vlans():
+            for entry in vlan.cached_hosts_on_port(port):
+                entry.port = port
+            for neigh_cache in vlan.dyn_neigh_cache_by_ipv.values():
+                for entry in neigh_cache.values():
+                    if entry.port is not None and entry.port.number == port.number:
+                        entry.port = port
+
+    @staticmethod
+    def _vids_str(vids):
+        vids = [str(vid) for vid in sorted(vids)]
+        if len(vids) > 5:
+            vids[5:] = ["..."]
+        return ", ".join(vids) or "none"
+
+    def _add_port_vlans_in_place(self, port_changes, up_port_nos, built_vids):
+        """Return flows adding what ports changed in place now have.
+
+        Args:
+            port_changes (dict): _port_vlans_changes().
+            up_port_nos (set): numbers of the ports that are up.
+            built_vids (set): IDs of the VLANs whose flows are added anyway.
+        Returns:
+            list: OpenFlow messages.
+        """
+        ofmsgs = []
+        retagged_vids = set()
+        for port_num, change in sorted(port_changes.items()):
+            port = self.dp.ports[port_num]
+            self._rehome_port_hosts(port)
+            retagged_vids.update(change.retagged_vids)
+            self.logger.info(
+                "%s (%s) VLANs changed in place, %u hosts kept"
+                " (flows deleted on VIDs %s, added on VIDs %s)"
+                % (
+                    port,
+                    port.description,
+                    port.hosts_count(),
+                    self._vids_str(vlan.vid for vlan in change.del_vlans),
+                    self._vids_str(change.add_vids),
+                )
+            )
+            if port_num not in up_port_nos or not port.running():
+                continue
+            add_vlans = [self.dp.vlans[vid] for vid in sorted(change.add_vids)]
+            for manager in self._managers:
+                ofmsgs.extend(manager.add_port_vlans(port, add_vlans, change.untagged))
+            if change.acls_changed and self.acl_manager:
+                ofmsgs.extend(self.acl_manager.cold_start_port(port))
+        # A VLAN floods tagged or untagged to a port as the port carries it.
+        retagged_vids -= built_vids
+        if retagged_vids:
+            ofmsgs.extend(
+                self.add_vlans([self.dp.vlans[vid] for vid in sorted(retagged_vids)])
+            )
+        return ofmsgs
+
     def _routers_change(self, new_dp):
         """Return how new_dp changes which VLANs route with which, if it does.
 
@@ -1995,13 +2202,19 @@ class Valve:
         )
         if deleted_ports:
             ofmsgs.extend(self.ports_delete(deleted_ports))
+        in_place = {}
         if changed_ports:
             expire_vids_by_port = self._changed_port_expire_vids(
                 new_dp, changed_ports, expire_vids
             )
+            in_place = self._port_vlans_changes(
+                new_dp, changed_ports, (changed_vids, deleted_vids, changed_acl_vlans)
+            )
+            ofmsgs.extend(self._del_port_vlans_in_place(in_place, expire_vids_by_port))
             ofmsgs.extend(
                 self.ports_delete(
-                    changed_ports, expire_vids_by_port=expire_vids_by_port
+                    changed_ports - in_place.keys(),
+                    expire_vids_by_port=expire_vids_by_port,
                 )
             )
         if deleted_vids:
@@ -2053,7 +2266,16 @@ class Valve:
             ofmsgs.extend(
                 self.ports_add(
                     [port for port in added_ports if port in up_port_nos]
-                    + [port for port in changed_ports if port in up_port_nos]
+                    + [
+                        port
+                        for port in changed_ports
+                        if port in up_port_nos and port not in in_place
+                    ]
+                )
+            )
+            ofmsgs.extend(
+                self._add_port_vlans_in_place(
+                    in_place, up_port_nos, added_vids | changed_vids
                 )
             )
         if self.acl_manager:
@@ -2079,6 +2301,11 @@ class Valve:
             # so install their routes on the added or changed VLAN too.
             vlan = self.dp.vlans[vid]
             for route_manager in self._route_manager_by_ipv.values():
+                if vid in added_vids:
+                    # And their connected subnets, which add_vlans() leaves
+                    # out of an added VLAN as on a cold start: a port changed
+                    # in place does not add the VLANs it gains again.
+                    ofmsgs.extend(route_manager.add_routed_vlan_subnets(vlan))
                 ofmsgs.extend(route_manager.add_routed_vlan_routes(vlan))
         ofmsgs.extend(self._replay_gained_peers(routers_change))
         # A changed VLAN was added back with all its faucet_extra_ips.

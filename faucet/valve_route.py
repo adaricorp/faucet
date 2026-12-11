@@ -679,25 +679,10 @@ class ValveRouteManager(ValveManagerBase):
             ofmsgs.extend(
                 self._add_faucet_fib_to_vip(vlan, priority, faucet_vip, faucet_vip_host)
             )
-        routed_vlans = self._routed_vlans(vlan)
-        if not cold_start and not self.global_routing:
-            for routed_vlan in routed_vlans:
-                if routed_vlan == vlan or isinstance(routed_vlan, AnonVLAN):
-                    continue
-                for faucet_vip in routed_vlan.faucet_vips_by_ipv(self.IPV):
-                    if self.proactive_learn and not faucet_vip.ip.is_link_local:
-                        # When warm starting, reinstall FIB routes for FAUCET VIP subnets
-                        # of other VLANs in the same router as this VLAN
-                        learn_connected_priority = (
-                            self.route_priority + faucet_vip.network.prefixlen
-                        )
-                        ofmsgs.append(
-                            self.fib_table.flowmod(
-                                self._route_match(vlan, faucet_vip),
-                                priority=learn_connected_priority,
-                                inst=(self.fib_table.goto(self.vip_table),),
-                            )
-                        )
+        if not cold_start:
+            # When warm starting, reinstall FIB routes for FAUCET VIP subnets
+            # of other VLANs in the same router as this VLAN
+            ofmsgs.extend(self.add_routed_vlan_subnets(vlan))
         return ofmsgs
 
     def dp_vlan_refs(self, dp_vlans):
@@ -881,6 +866,37 @@ class ValveRouteManager(ValveManagerBase):
                     in_match, priority=self._route_priority(ip_dst), inst=inst
                 )
             )
+        return ofmsgs
+
+    def add_routed_vlan_subnets(self, vlan):
+        """Add the connected subnets of the other VLANs routed with a VLAN.
+
+        Adding a VLAN installs its own connected subnets on every VLAN routed
+        with it, so a cold start, which adds them all, installs each subnet
+        on each of them. A VLAN added or changed by a warm start gets the
+        subnets of the VLANs already there from here.
+
+        Args:
+            vlan (vlan): VLAN to add the subnets to.
+        Returns:
+            list: OpenFlow messages.
+        """
+        ofmsgs = []
+        if self.global_routing or not self.proactive_learn:
+            return ofmsgs
+        for routed_vlan in self._routed_vlans(vlan):
+            if routed_vlan == vlan or isinstance(routed_vlan, AnonVLAN):
+                continue
+            for faucet_vip in routed_vlan.faucet_vips_by_ipv(self.IPV):
+                if faucet_vip.ip.is_link_local:
+                    continue
+                ofmsgs.append(
+                    self.fib_table.flowmod(
+                        self._route_match(vlan, faucet_vip),
+                        priority=self.route_priority + faucet_vip.network.prefixlen,
+                        inst=(self.fib_table.goto(self.vip_table),),
+                    )
+                )
         return ofmsgs
 
     def add_routed_vlan_routes(self, vlan):
@@ -1672,6 +1688,16 @@ class ValveRouteManager(ValveManagerBase):
 
     def control_plane_handler(self, now, pkt_meta):
         return self._proactive_resolve_neighbor(now, pkt_meta)
+
+    def add_port_vlans(self, port, vlans, untagged):
+        # As for a port added, for the next hops expired on the port.
+        return self.add_port(port)
+
+    def del_port_vlans(self, port, vlans, untagged):
+        # A port's own flows are on its untagged VLAN alone: see del_port().
+        if untagged:
+            return self.del_port(port)
+        return []
 
 
 class ValveIPv4RouteManager(ValveRouteManager):
