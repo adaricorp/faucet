@@ -198,6 +198,32 @@ class ValvePipeline(ValveManagerBase):
             )
         return ofmsgs
 
+    def add_port_vlans(self, port, vlans, untagged):
+        ofmsgs = []
+        if self.egress_table is None:
+            return ofmsgs
+        for vlan in vlans:
+            pop_vlan = port.native_vlan is not None and vlan.vid == port.native_vlan.vid
+            ofmsgs.append(self._add_egress_table_rule(port, vlan, pop_vlan=pop_vlan))
+        return ofmsgs
+
+    def del_port_vlans(self, port, vlans, untagged):
+        ofmsgs = []
+        if self.egress_table is None:
+            return ofmsgs
+        for vlan in vlans:
+            metadata, metadata_mask = faucet_md.get_egress_metadata(
+                port.number, vlan.vid
+            )
+            ofmsgs.append(
+                self.egress_table.flowdel(
+                    self.egress_table.match(
+                        vlan=vlan, metadata=metadata, metadata_mask=metadata_mask
+                    )
+                )
+            )
+        return ofmsgs
+
     def filter_packets(self, match_dict, priority_offset=0):
         """get a list of flow modification messages to filter packets from
         the pipeline.

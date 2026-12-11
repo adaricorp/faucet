@@ -1673,6 +1673,16 @@ class ValveRouteManager(ValveManagerBase):
     def control_plane_handler(self, now, pkt_meta):
         return self._proactive_resolve_neighbor(now, pkt_meta)
 
+    def add_port_vlans(self, port, vlans, untagged):
+        # As for a port added, for the next hops expired on the port.
+        return self.add_port(port)
+
+    def del_port_vlans(self, port, vlans, untagged):
+        # A port's own flows are on its untagged VLAN alone: see del_port().
+        if untagged:
+            return self.del_port(port)
+        return []
+
 
 class ValveIPv4RouteManager(ValveRouteManager):
     """Implement IPv4 RIB/FIB."""

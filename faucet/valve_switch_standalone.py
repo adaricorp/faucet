@@ -636,6 +636,85 @@ class ValveSwitchManager(ValveManagerBase):  # pylint: disable=too-many-public-m
                 ofmsgs.extend(self.lacp_advertise(port))
         return ofmsgs
 
+    def add_port_vlans(self, port, vlans, untagged):
+        """Add a port's flows for some of its VLANs, as add_port() does.
+
+        Args:
+            port (Port): the port, of the config being applied.
+            vlans (list): VLANs of the port to add its flows for, its new
+                untagged VLAN among them if untagged.
+            untagged (bool): True if the port's untagged VLAN changes.
+        Returns:
+            list: OpenFlow messages.
+        """
+        ofmsgs = []
+        mirror_act = port.mirror_actions()
+        native_vlan = self._native_vlan(port)
+        for vlan in vlans:
+            if native_vlan is not None and vlan.vid == native_vlan.vid:
+                ofmsgs.append(self._port_add_vlan_rules(port, native_vlan, mirror_act))
+            else:
+                ofmsgs.append(
+                    self._port_add_vlan_rules(port, vlan, mirror_act, push_vlan=False)
+                )
+        if untagged and native_vlan is None and port.count_untag_vlan_miss:
+            ofmsgs.append(
+                self.vlan_table.flowdrop(
+                    self.vlan_table.match(in_port=port.number, vlan=NullVLAN()),
+                    priority=self.low_priority,
+                )
+            )
+        return ofmsgs
+
+    def del_port_vlans(self, port, vlans, untagged):
+        """Delete a port's flows for some of its VLANs, and the flows of the
+        hosts learned on the port on them, leaving its other VLANs' flows.
+
+        Args:
+            port (Port): the port, of the running config.
+            vlans (list): VLANs of the port to delete its flows for.
+            untagged (bool): True if the port's untagged VLAN changes.
+        Returns:
+            list: OpenFlow messages.
+        """
+        ofmsgs = []
+        native_vlan = self._native_vlan(port)
+        for vlan in vlans:
+            ofmsgs.append(
+                self.eth_src_table.flowdel(
+                    self.eth_src_table.match(in_port=port.number, vlan=vlan)
+                )
+            )
+            ofmsgs.append(
+                self.eth_dst_table.flowdel(
+                    self.eth_dst_table.match(vlan=vlan), out_port=port.number
+                )
+            )
+            if self.eth_dst_hairpin_table:
+                ofmsgs.append(
+                    self.eth_dst_hairpin_table.flowdel(
+                        self.eth_dst_hairpin_table.match(in_port=port.number, vlan=vlan)
+                    )
+                )
+            if native_vlan is None or vlan.vid != native_vlan.vid:
+                ofmsgs.append(
+                    self.vlan_table.flowdel(
+                        self.vlan_table.match(in_port=port.number, vlan=vlan),
+                        priority=self.low_priority,
+                        strict=True,
+                    )
+                )
+        # The untagged flow is replaced in place unless the untagged VLAN
+        # changes, as add_port_vlans() adds it again with the same match.
+        if untagged and (native_vlan is not None or port.count_untag_vlan_miss):
+            ofmsgs.append(
+                self.vlan_table.flowdel(
+                    self.vlan_table.match(in_port=port.number, vlan=NullVLAN()),
+                    priority=self.low_priority,
+                )
+            )
+        return ofmsgs
+
     def _del_host_flows(self, port):
         ofmsgs = []
         ofmsgs.append(

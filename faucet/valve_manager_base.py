@@ -48,3 +48,15 @@ class ValveManagerBase:
     def del_port(self, port):
         """delete flows in response to a port removal"""
         return []
+
+    def add_port_vlans(self, port, vlans, untagged):
+        """install a port's flows for some of its VLANs, leaving its others.
+
+        untagged is True if the port's untagged VLAN changes."""
+        return []
+
+    def del_port_vlans(self, port, vlans, untagged):
+        """delete a port's flows for some of its VLANs, leaving its others.
+
+        untagged is True if the port's untagged VLAN changes."""
+        return []
