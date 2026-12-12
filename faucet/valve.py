@@ -1763,6 +1763,9 @@ class Valve:
                     continue
                 if port.number not in self.dp.dyn_up_port_nos:
                     continue
+                # A disabled port gets no flows, as when it is added.
+                if not port.running():
+                    continue
                 ofmsgs.extend(
                     self._port_delete_flows_state(port, managers=[self.switch_manager])
                 )
